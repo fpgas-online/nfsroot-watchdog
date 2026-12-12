@@ -54,7 +54,7 @@ reboots when:
 
 Otherwise it never reboots while the lock or an inhibit file exists. It never counts a
 read error other than ESTALE as a change. It waits up to an hour for logged-in
-users.
+users; a tmux window somebody left open is not one.
 
 **Warning.** At least five minutes (`WARN_BEFORE`) before rebooting, it
 broadcasts a warning to `/dev/console`, to every terminal `who` lists, to the

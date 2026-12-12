@@ -68,7 +68,8 @@
 
 # A server update lock older than this is taken to be from an abandoned run.
 #LOCK_MAX_AGE=86400
-# How long a due reboot waits for logged-in users (who).
+# How long a due reboot waits for logged-in users (who). tmux windows do not
+# count, the login of the person using them does.
 #USER_GRACE=3600
 # 1: log "would reboot" instead of rebooting.
 #DRY_RUN=0

@@ -435,7 +435,10 @@ if [ "$now" -lt $(($(cat "$STATE/warned") + WARN_BEFORE)) ]; then
 	exit 0
 fi
 
-users=$(who | wc -l)
+# tmux can write a login record for each window, with tmux(PID).%PANE as its
+# host. The window outlives the person, who has a record of their own for
+# the ssh or console login, so only that one counts.
+users=$(who | grep -vc ' tmux([0-9]*)\.%[0-9]*$')
 if [ "$users" -gt 0 ] && [ "$now" -lt $((deadline + USER_GRACE)) ]; then
 	if [ ! -e "$STATE/user-wait" ]; then
 		log "deferring reboot up to ${USER_GRACE}s: $users login session(s)"

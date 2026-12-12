@@ -671,6 +671,43 @@ def test_logged_in_users_defer_the_reboot_up_to_the_grace(client):
     assert client.rebooted() == ["systemctl reboot"]
 
 
+# busybox's who on bookworm, with one person logged in over ssh in a tmux window.
+WHO_SSH = "pi              pts/2           00:00   Dec 12 06:31:53  127.0.0.1\n"
+WHO_TMUX = "pi              pts/4           00:00   Dec 12 06:31:53  tmux(4381).%2\n"
+
+
+@needs_busybox
+def test_a_tmux_window_nobody_is_logged_in_to_does_not_defer_the_reboot(client):
+    client.set_now(T0 + 100)
+    client.write_lower(GEN, f"{T0 + 100} x\n")
+    client.check()
+    deadline = client.deadline()
+    (client.state / "fake-who").write_text(WHO_TMUX)
+
+    client.set_now(deadline - 360)
+    client.check()  # the window is still warned: somebody may come back to it
+    assert "will REBOOT" in (client.dev / "pts/4").read_text()
+
+    client.set_now(deadline)
+    client.check()
+    assert client.rebooted() == ["systemctl reboot"]
+
+
+@needs_busybox
+def test_somebody_logged_in_to_a_tmux_window_defers_the_reboot(client):
+    client.set_now(T0 + 100)
+    client.write_lower(GEN, f"{T0 + 100} x\n")
+    client.check()
+    deadline = client.deadline()
+    (client.state / "fake-who").write_text(WHO_SSH + WHO_TMUX)
+    client.set_now(deadline - 360)
+    client.check()
+
+    client.set_now(deadline)
+    assert "1 login session(s)" in client.check()
+    assert client.rebooted() == []
+
+
 @needs_busybox
 def test_stale_systemd_forces_the_reboot(client):
     # systemd-shutdown is what PID 1 execs at the very end of a clean
