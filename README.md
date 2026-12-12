@@ -103,7 +103,7 @@ with netconsole outlives the reboot.
 provides `nfsroot-generation`:
 
 ```sh
-nfsroot-generation begin /srv/nfs/root     # take the lock (kept if already there)
+nfsroot-generation begin /srv/nfs/root     # take the lock, or renew one left by a failed update
 chroot /srv/nfs/root apt-get -y dist-upgrade
 nfsroot-generation end /srv/nfs/root       # bump if anything changed, then unlock
 
@@ -117,7 +117,9 @@ lock's. It uses ctime, not mtime, because dpkg unpacks files with old mtimes and
 caches and logs are ignored (`--ignore` adds more). An update that changed
 nothing doesn't reboot anyone. If an update fails part-way, the lock stays: the
 clients keep running on the old root rather than reboot into a half-built one.
-The next successful update publishes both.
+The next successful update publishes both. Clients ignore a lock that is more than
+a day old (`LOCK_MAX_AGE`), so `begin` renews the time of a lock that is already
+there.
 
 **One directory per version.** Updating a root in place always leaves some
 clients on stale files until they reboot. A server can avoid that by never

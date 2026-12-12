@@ -487,6 +487,24 @@ def test_abandoned_update_lock_is_ignored_and_logged_once(client):
 
 
 @needs_busybox
+def test_repeated_update_with_an_old_lock_holds(client):
+    # An update failed two days ago and its lock was left. It is repeated
+    # now: while it runs, a client must not reboot into the root.
+    now = int(time.time())
+    client.write_lower(LOCK, f"{now - 2 * 86400} 2026-09-22T00:00:00Z update\n")
+    client.write_lower(GEN, f"{now - 10} x\n")
+    client.set_now(now)
+    client.check()
+    assert client.deadline() is not None
+
+    subprocess.run([sys.executable, str(SRC / "nfsroot-generation"), "begin", str(client.lower)],
+                   check=True)
+    client.set_now(now + 60)
+    assert "NFS root update in progress" in client.check()
+    assert client.deadline() is None
+
+
+@needs_busybox
 def test_unparseable_lock_still_holds(client):
     client.write_lower(LOCK, "garbage\n")
     client.write_lower(GEN, f"{T0 + 10} x\n")
