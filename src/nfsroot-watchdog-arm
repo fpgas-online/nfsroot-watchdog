@@ -24,7 +24,7 @@ DEV_DIR CONFIRM QUIET LOCK_MAX_AGE USER_GRACE DRY_RUN"
 
 # Every applet the check script calls. Nothing else is on its PATH, so a
 # missing one fails loudly here rather than silently falling back to the root.
-APPLETS="sh cat cut date grep head md5sum reboot rm sed stat sync timeout touch wc who"
+APPLETS="sh cat cut date grep head md5sum reboot rm sed stat sync timeout touch who"
 
 # Under set -e a failure ends the script with only the failing command's own
 # message, in the journal. Say which step failed, in the journal and in the
