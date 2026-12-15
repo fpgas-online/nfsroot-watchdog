@@ -112,7 +112,14 @@ DEFAULT_IGNORE = [
     "proc",
     "sys",
     "dev",
+    # _write_atomic's temporary files, left behind if it was killed.
+    ".nfsroot-generation.*",
+    "*/.nfsroot-generation.*",
 ]
+
+
+class DamagedLock(Exception):
+    """The lock's second line is not one `begin` wrote. Nothing has been written."""
 
 
 def _inside(root, path):
@@ -157,7 +164,14 @@ def _changes_since(path):
     with open(path) as f:
         recorded = f.read().splitlines()[1:2]
     if recorded and recorded[0].startswith(SINCE):
-        return int(recorded[0].removeprefix(SINCE))
+        try:
+            return int(recorded[0].removeprefix(SINCE))
+        except ValueError:
+            raise DamagedLock(
+                f"{path}: the second line {recorded[0]!r} is not '{SINCE}<nanoseconds>' as begin "
+                "writes it, so it cannot tell since when changes count. Look at the root; then "
+                "remove the lock and run `begin`, the update, and `end --bump always`"
+            ) from None
     return ctime
 
 
@@ -562,26 +576,30 @@ def main(argv=None):
     if not os.path.isdir(args.root):
         ap.error(f"{args.root} is not a directory")
 
-    if args.cmd == "begin":
-        result = begin(args.root, args.lock, args.label)
-    elif args.cmd == "scan":
-        result = scan(args.root, args.lock, args.ignore, args.sample)
-    elif args.cmd == "end":
-        result = end(args.root, args.lock, args.generation, args.ignore, args.bump, args.sample)
-    elif args.cmd == "status":
-        result = status(args.root, args.lock, args.generation)
-    else:
-        command = args.command[1:] if args.command[:1] == ["--"] else args.command
-        if not command:
-            ap.error("run needs a command after --")
-        begin(args.root, args.lock, "run: " + " ".join(command))
-        rc = subprocess.call(command)
-        if rc != 0:
-            print(f"nfsroot-generation: command failed (exit {rc}); leaving the update lock "
-                  f"{args.lock} in place, clients will not reboot into this root",
-                  file=sys.stderr)
-            return rc
-        result = end(args.root, args.lock, args.generation, args.ignore, args.bump, args.sample)
+    try:
+        if args.cmd == "begin":
+            result = begin(args.root, args.lock, args.label)
+        elif args.cmd == "scan":
+            result = scan(args.root, args.lock, args.ignore, args.sample)
+        elif args.cmd == "end":
+            result = end(args.root, args.lock, args.generation, args.ignore, args.bump, args.sample)
+        elif args.cmd == "status":
+            result = status(args.root, args.lock, args.generation)
+        else:
+            command = args.command[1:] if args.command[:1] == ["--"] else args.command
+            if not command:
+                ap.error("run needs a command after --")
+            begin(args.root, args.lock, "run: " + " ".join(command))
+            rc = subprocess.call(command)
+            if rc != 0:
+                print(f"nfsroot-generation: command failed (exit {rc}); leaving the update lock "
+                      f"{args.lock} in place, clients will not reboot into this root",
+                      file=sys.stderr)
+                return rc
+            result = end(args.root, args.lock, args.generation, args.ignore, args.bump, args.sample)
+    except DamagedLock as e:
+        print(f"nfsroot-generation {args.cmd}: {e}", file=sys.stderr)
+        return 1
     json.dump(result, sys.stdout)
     print()
     return 0

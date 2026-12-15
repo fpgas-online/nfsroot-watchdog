@@ -308,3 +308,40 @@ def test_run_needs_a_command(tmp_path):
 def test_root_must_exist(tmp_path):
     r = cli("begin", tmp_path / "missing", check=False)
     assert r.returncode != 0
+
+
+def test_a_repeated_begin_renews_a_custom_lock(tmp_path):
+    root = make_root(tmp_path)
+    tick()
+    cli("--lock", "/var/lib/mylock", "begin", root, "--label", "first")
+    tick()
+    (root / "usr/bin/tool").write_text("new\n")
+    tick()
+    second = cli_json("--lock", "/var/lib/mylock", "begin", root, "--label", "second")
+    assert second["taken"] is False
+    lines = (root / "var/lib/mylock").read_text().splitlines()
+    assert lines[0] == second["content"] and lines[1].startswith(ng.SINCE)
+    r = cli_json("--lock", "/var/lib/mylock", "end", root)
+    assert r["sample"] == ["/usr/bin/tool"]
+    assert not (root / "var/lib/mylock").exists()
+
+
+def test_a_damaged_lock_is_refused_with_a_clear_message(tmp_path):
+    root = make_root(tmp_path)
+    cli("begin", root)
+    lock_of(root).write_text(lock_of(root).read_text() + "since yesterday\n")
+    for cmd in (["begin", root], ["scan", root], ["end", root], ["run", root, "--", "true"]):
+        r = cli(*cmd, check=False)
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "is not 'since <nanoseconds>'" in r.stderr and "Traceback" not in r.stderr
+    assert lock_of(root).exists() and not gen_of(root).exists()
+
+
+def test_a_temporary_file_left_by_the_tool_is_not_a_change(tmp_path):
+    root = make_root(tmp_path)
+    tick()
+    cli("begin", root)
+    tick()
+    (lock_of(root).parent / ".nfsroot-generation.abc123").write_text("half\n")
+    (root / "etc/.nfsroot-generation.x").write_text("half\n")
+    assert cli_json("end", root)["bumped"] is False
