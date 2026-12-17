@@ -153,14 +153,59 @@ def test_no_lock_means_bump(tmp_path):
 # --- begin / end ---------------------------------------------------------------
 
 
-def test_begin_keeps_an_existing_lock(tmp_path):
+def make_lock_old(root, epoch=1_700_000_000):
+    """An update that failed long ago. Only the time written in the lock can
+    be set: nothing can set a ctime."""
+    _epoch, rest = lock_of(root).read_text().split(" ", 1)
+    lock_of(root).write_text(f"{epoch} {rest}")
+
+
+def test_begin_renews_the_time_of_an_existing_lock(tmp_path):
+    # Clients ignore a lock whose time is more than a day old.
     root = make_root(tmp_path)
-    first = cli_json("begin", root)
-    assert first["taken"] is True
-    tick()
-    second = cli_json("begin", root)
+    assert cli_json("begin", root, "--label", "first")["taken"] is True
+    make_lock_old(root)
+    second = cli_json("begin", root, "--label", "second")
     assert second["taken"] is False
-    assert second["content"] == first["content"]
+    line = cli_json("status", root)["lock"]
+    assert line == second["content"]
+    epoch, _iso, label = line.split()
+    assert abs(int(epoch) - time.time()) < 60
+    assert label == "second"
+
+
+def test_every_renewal_keeps_the_changes_of_the_first_attempt(tmp_path):
+    root = make_root(tmp_path)
+    tick()
+    cli("begin", root)
+    tick()
+    (root / "usr/bin/tool").write_text("new\n")
+    for _ in range(3):
+        tick()
+        cli("begin", root)
+    tick()
+    r = cli_json("end", root)
+    assert r["bumped"] is True
+    assert r["sample"] == ["/usr/bin/tool"]  # not the older etc/passwd
+
+
+def test_renewing_the_lock_is_not_a_change(tmp_path):
+    root = make_root(tmp_path)
+    tick()
+    cli("begin", root)
+    tick()
+    cli("begin", root)
+    assert cli_json("end", root)["bumped"] is False
+
+
+def test_label_stays_on_the_first_line(tmp_path):
+    # The second line is the tool's own: a label must not write to it.
+    root = make_root(tmp_path)
+    tick()
+    cli("begin", root, "--label", "update\nsince 9999999999999999999")
+    assert cli_json("status", root)["lock"].endswith(" update since 9999999999999999999")
+    (root / "usr/bin/tool").write_text("new\n")
+    assert cli_json("end", root)["bumped"] is True
 
 
 def test_noop_update_does_not_bump(tmp_path):
@@ -246,8 +291,8 @@ def test_run_failure_keeps_the_lock_and_the_next_run_publishes_both(tmp_path):
     assert lock_of(root).exists()
     assert not gen_of(root).exists()
 
-    # The retry changes nothing itself, but the kept lock still dates from
-    # the failed attempt, so its change is published now.
+    # The retry changes nothing itself, but changes still count from the
+    # failed attempt, so its change is published now.
     r = cli_json("run", root, "--", "true")
     assert r["bumped"] is True
     assert r["sample"] == ["/usr/bin/tool"]
@@ -263,3 +308,40 @@ def test_run_needs_a_command(tmp_path):
 def test_root_must_exist(tmp_path):
     r = cli("begin", tmp_path / "missing", check=False)
     assert r.returncode != 0
+
+
+def test_a_repeated_begin_renews_a_custom_lock(tmp_path):
+    root = make_root(tmp_path)
+    tick()
+    cli("--lock", "/var/lib/mylock", "begin", root, "--label", "first")
+    tick()
+    (root / "usr/bin/tool").write_text("new\n")
+    tick()
+    second = cli_json("--lock", "/var/lib/mylock", "begin", root, "--label", "second")
+    assert second["taken"] is False
+    lines = (root / "var/lib/mylock").read_text().splitlines()
+    assert lines[0] == second["content"] and lines[1].startswith(ng.SINCE)
+    r = cli_json("--lock", "/var/lib/mylock", "end", root)
+    assert r["sample"] == ["/usr/bin/tool"]
+    assert not (root / "var/lib/mylock").exists()
+
+
+def test_a_damaged_lock_is_refused_with_a_clear_message(tmp_path):
+    root = make_root(tmp_path)
+    cli("begin", root)
+    lock_of(root).write_text(lock_of(root).read_text() + "since yesterday\n")
+    for cmd in (["begin", root], ["scan", root], ["end", root], ["run", root, "--", "true"]):
+        r = cli(*cmd, check=False)
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "is not 'since <nanoseconds>'" in r.stderr and "Traceback" not in r.stderr
+    assert lock_of(root).exists() and not gen_of(root).exists()
+
+
+def test_a_temporary_file_left_by_the_tool_is_not_a_change(tmp_path):
+    root = make_root(tmp_path)
+    tick()
+    cli("begin", root)
+    tick()
+    (lock_of(root).parent / ".nfsroot-generation.abc123").write_text("half\n")
+    (root / "etc/.nfsroot-generation.x").write_text("half\n")
+    assert cli_json("end", root)["bumped"] is False

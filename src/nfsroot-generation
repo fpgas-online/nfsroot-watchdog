@@ -21,7 +21,8 @@ stagger slot.
 
 What counts as a change
 -----------------------
-Any file or symlink whose ctime is not older than the lock's. A file replaced by
+Any file or symlink whose ctime is not older than the lock's (after a failed
+update: than the first attempt's lock). A file replaced by
 rename (dpkg, most config-management tools) is a new inode, and every client
 that had it open or cached gets ESTALE for the old one. ctime rather than
 mtime because dpkg unpacks files with the package's own old mtimes and some
@@ -31,9 +32,11 @@ goes, and a real change shows up as a changed file inside them. Build
 scratch, caches and logs (--ignore, with sensible defaults) do not count
 either.
 
-`begin` keeps an existing lock, so after a failed update the next
-successful one also publishes what the failed one changed. `end` without a
-lock cannot tell what changed and bumps.
+After a failed update the lock stays. The next `begin` keeps the moment the
+first attempt started, so the next successful update also publishes what the
+failed one changed. It renews the time on the lock's first line, because
+clients ignore a lock whose time is more than a day old (LOCK_MAX_AGE).
+`end` without a lock cannot tell what changed and bumps.
 
 One directory per version
 -------------------------
@@ -82,6 +85,8 @@ GEN_FILE = "/etc/nfsroot-watchdog/generation"
 VERSION_FILE = "/etc/nfsroot-watchdog/version"
 LOCK_FILE = "/etc/nfsroot-watchdog/update.lock"
 FLEET_INHIBIT = "/etc/nfsroot-watchdog/inhibit"
+# Start of the second line of a renewed lock: see _changes_since.
+SINCE = "since "
 
 VERSIONS_DIR = "versions"
 CURRENT_LINK = "current"
@@ -107,7 +112,14 @@ DEFAULT_IGNORE = [
     "proc",
     "sys",
     "dev",
+    # _write_atomic's temporary files, left behind if it was killed.
+    ".nfsroot-generation.*",
+    "*/.nfsroot-generation.*",
 ]
+
+
+class DamagedLock(Exception):
+    """The lock's second line is not one `begin` wrote. Nothing has been written."""
 
 
 def _inside(root, path):
@@ -143,12 +155,32 @@ def _ignored(rel, patterns):
     return any(fnmatch.fnmatchcase(rel, p) for p in patterns)
 
 
+def _changes_since(path):
+    """The moment (ns) from which changes count for the lock at PATH.
+
+    It is the ctime of the lock the first attempt took. `begin` writes it on
+    the second line when it replaces that lock by a renewed one."""
+    ctime = os.lstat(path).st_ctime_ns
+    with open(path) as f:
+        recorded = f.read().splitlines()[1:2]
+    if recorded and recorded[0].startswith(SINCE):
+        try:
+            return int(recorded[0].removeprefix(SINCE))
+        except ValueError:
+            raise DamagedLock(
+                f"{path}: the second line {recorded[0]!r} is not '{SINCE}<nanoseconds>' as begin "
+                "writes it, so it cannot tell since when changes count. Look at the root; then "
+                "remove the lock and run `begin`, the update, and `end --bump always`"
+            ) from None
+    return ctime
+
+
 def scan(root, lock=LOCK_FILE, ignore=(), sample_size=20):
     """Files and symlinks under ROOT changed since the lock was taken."""
     patterns = [p.strip("/") for p in (*DEFAULT_IGNORE, *ignore)]
     patterns += [p.lstrip("/") for p in (LOCK_FILE, GEN_FILE, FLEET_INHIBIT, lock)]
     try:
-        since_ns = os.lstat(_inside(root, lock)).st_ctime_ns
+        since_ns = _changes_since(_inside(root, lock))
     except FileNotFoundError:
         return {
             "bump": True,
@@ -196,12 +228,15 @@ def scan(root, lock=LOCK_FILE, ignore=(), sample_size=20):
 
 def begin(root, lock=LOCK_FILE, label="update"):
     path = _inside(root, lock)
+    # On one line: the second line is ours.
+    content = _stamp(" ".join(label.split()))
     if os.path.exists(path):
-        with open(path) as f:
-            return {"lock": lock, "taken": False, "content": f.readline().strip()}
+        # Clients read the first line only, so this reaches those that know
+        # nothing of the second.
+        _write_atomic(path, f"{content}\n{SINCE}{_changes_since(path)}\n")
+        return {"lock": lock, "taken": False, "content": content}
     # O_EXCL: two concurrent `begin`s must not both think they took it.
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    content = _stamp(label)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     except FileExistsError:
@@ -541,26 +576,30 @@ def main(argv=None):
     if not os.path.isdir(args.root):
         ap.error(f"{args.root} is not a directory")
 
-    if args.cmd == "begin":
-        result = begin(args.root, args.lock, args.label)
-    elif args.cmd == "scan":
-        result = scan(args.root, args.lock, args.ignore, args.sample)
-    elif args.cmd == "end":
-        result = end(args.root, args.lock, args.generation, args.ignore, args.bump, args.sample)
-    elif args.cmd == "status":
-        result = status(args.root, args.lock, args.generation)
-    else:
-        command = args.command[1:] if args.command[:1] == ["--"] else args.command
-        if not command:
-            ap.error("run needs a command after --")
-        begin(args.root, args.lock, "run: " + " ".join(command))
-        rc = subprocess.call(command)
-        if rc != 0:
-            print(f"nfsroot-generation: command failed (exit {rc}); leaving the update lock "
-                  f"{args.lock} in place, clients will not reboot into this root",
-                  file=sys.stderr)
-            return rc
-        result = end(args.root, args.lock, args.generation, args.ignore, args.bump, args.sample)
+    try:
+        if args.cmd == "begin":
+            result = begin(args.root, args.lock, args.label)
+        elif args.cmd == "scan":
+            result = scan(args.root, args.lock, args.ignore, args.sample)
+        elif args.cmd == "end":
+            result = end(args.root, args.lock, args.generation, args.ignore, args.bump, args.sample)
+        elif args.cmd == "status":
+            result = status(args.root, args.lock, args.generation)
+        else:
+            command = args.command[1:] if args.command[:1] == ["--"] else args.command
+            if not command:
+                ap.error("run needs a command after --")
+            begin(args.root, args.lock, "run: " + " ".join(command))
+            rc = subprocess.call(command)
+            if rc != 0:
+                print(f"nfsroot-generation: command failed (exit {rc}); leaving the update lock "
+                      f"{args.lock} in place, clients will not reboot into this root",
+                      file=sys.stderr)
+                return rc
+            result = end(args.root, args.lock, args.generation, args.ignore, args.bump, args.sample)
+    except DamagedLock as e:
+        print(f"nfsroot-generation {args.cmd}: {e}", file=sys.stderr)
+        return 1
     json.dump(result, sys.stdout)
     print()
     return 0
